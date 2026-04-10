@@ -2985,7 +2985,7 @@ impl Data {
             entry.notified_at = Some(Instant::now());
         }
         Some((
-            "Outgoing Transaction".to_owned(),
+            "Swap Transaction".to_owned(),
             {
                 let prec = asset.precision.value() as usize;
                 format!("Sent: {}  {:.prec$}", asset.ticker.0, amount, prec = prec)
