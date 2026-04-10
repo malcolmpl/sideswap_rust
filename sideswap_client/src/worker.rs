@@ -3269,18 +3269,45 @@ impl Data {
         } = msg;
         if let api::LocalMessageDetails::Wallet { txid } = details {
             self.register_swap_notification_candidate(txid);
+            // If A4 or A5 already fired for this txid (timing race: wallet sync completed
+            // before server notification arrived), emit A3 "Swap Transaction" directly now
+            // and mark as notified to prevent re-fire in future cycles.
+            // Retroactive A3: prior tier fired AND A3 has not yet emitted for this txid.
+            // The notified_at guard prevents double-fire if the backend re-sends.
+            let prior_notified = self.wallet_data
+                .as_ref()
+                .map(|wd| {
+                    (wd.incoming_notified.contains_key(&txid)
+                        || wd.outgoing_notified.contains_key(&txid))
+                        && !wd
+                            .swap_notifications
+                            .get(&txid)
+                            .map(|m| m.notified_at.is_some())
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if prior_notified {
+                if let Some(entry) = self
+                    .wallet_data
+                    .as_mut()
+                    .and_then(|wd| wd.swap_notifications.get_mut(&txid))
+                {
+                    entry.notified_at = Some(Instant::now());
+                }
+                self.ui.send(proto::from::Msg::LocalMessage(proto::from::LocalMessage {
+                    title: "Swap Transaction".to_owned(),
+                    body,
+                }));
+                return;
+            }
             // Store backend notification for deferred handling in fire_tx_notifications.
-            // Skip if A3/A4/A5 already fired for this txid — backend may re-send (e.g. on
-            // confirmation) and we must not let the fallback path show a duplicate generic
-            // notification. Use or_insert so the first arrival wins within a single cycle.
+            // Skip if A3 already fired — backend may re-send on confirmation.
             if let Some(wd) = self.wallet_data.as_mut() {
-                let already_handled = wd.incoming_notified.contains_key(&txid)
-                    || wd.outgoing_notified.contains_key(&txid)
-                    || wd
-                        .swap_notifications
-                        .get(&txid)
-                        .map(|m| m.notified_at.is_some())
-                        .unwrap_or(false);
+                let already_handled = wd
+                    .swap_notifications
+                    .get(&txid)
+                    .map(|m| m.notified_at.is_some())
+                    .unwrap_or(false);
                 if !already_handled {
                     wd.pending_wallet_notifications
                         .entry(txid)

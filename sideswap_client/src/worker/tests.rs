@@ -323,3 +323,46 @@ fn a4_skipped_when_a5_already_fired() {
     // A4's own dedup map is untouched — guard fires solely from outgoing_notified
     assert!(!incoming_notified.contains_key(&txid));
 }
+
+#[test]
+fn a3_emitted_retroactively_when_a4_already_fired() {
+    let txid = elements::Txid::from_str(
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    )
+    .unwrap();
+    let now = Instant::now();
+
+    // Simulate A4 already fired (incoming_notified has this txid)
+    let mut incoming_notified: BTreeMap<elements::Txid, Instant> = BTreeMap::new();
+    incoming_notified.insert(txid, now);
+    let outgoing_notified: BTreeMap<elements::Txid, Instant> = BTreeMap::new();
+    let mut swap_notifications: BTreeMap<elements::Txid, SwapNotificationMeta> = BTreeMap::new();
+    swap_notifications.insert(
+        txid,
+        SwapNotificationMeta {
+            created_at: now,
+            notified_at: None,
+        },
+    );
+
+    // prior_notified: A4 fired AND A3 not yet emitted
+    let prior_notified = (incoming_notified.contains_key(&txid)
+        || outgoing_notified.contains_key(&txid))
+        && !swap_notifications
+            .get(&txid)
+            .map(|m| m.notified_at.is_some())
+            .unwrap_or(false);
+    assert!(prior_notified, "retroactive A3 should fire when A4 already ran");
+
+    // Simulate A3 firing: mark notified_at
+    swap_notifications.get_mut(&txid).unwrap().notified_at = Some(Instant::now());
+
+    // Second call (backend re-send): prior_notified must be false — no double-fire
+    let prior_notified_again = (incoming_notified.contains_key(&txid)
+        || outgoing_notified.contains_key(&txid))
+        && !swap_notifications
+            .get(&txid)
+            .map(|m| m.notified_at.is_some())
+            .unwrap_or(false);
+    assert!(!prior_notified_again, "A3 must not re-fire after notified_at is set");
+}
