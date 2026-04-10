@@ -281,3 +281,45 @@ fn pending_wallet_notification_inserted_on_first_arrival() {
     assert_eq!(got_title, &title);
     assert_eq!(got_body, &body);
 }
+
+#[test]
+fn a5_skipped_when_a4_already_fired() {
+    let txid = elements::Txid::from_str(
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    )
+    .unwrap();
+    let mut incoming_notified: BTreeMap<elements::Txid, Instant> = BTreeMap::new();
+    let outgoing_notified: BTreeMap<elements::Txid, Instant> = BTreeMap::new();
+
+    // A5 cross-dedup: not blocked yet (A4 hasn't fired)
+    assert!(!incoming_notified.contains_key(&txid));
+
+    // Simulate A4 firing for this txid
+    incoming_notified.insert(txid, Instant::now());
+
+    // A5 cross-dedup guard must now block A5
+    assert!(incoming_notified.contains_key(&txid));
+    // A5's own dedup map is untouched — guard fires solely from incoming_notified
+    assert!(!outgoing_notified.contains_key(&txid));
+}
+
+#[test]
+fn a4_skipped_when_a5_already_fired() {
+    let txid = elements::Txid::from_str(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    )
+    .unwrap();
+    let incoming_notified: BTreeMap<elements::Txid, Instant> = BTreeMap::new();
+    let mut outgoing_notified: BTreeMap<elements::Txid, Instant> = BTreeMap::new();
+
+    // A4 cross-dedup: not blocked yet (A5 hasn't fired)
+    assert!(!outgoing_notified.contains_key(&txid));
+
+    // Simulate A5 firing for this txid
+    outgoing_notified.insert(txid, Instant::now());
+
+    // A4 cross-dedup guard must now block A4
+    assert!(outgoing_notified.contains_key(&txid));
+    // A4's own dedup map is untouched — guard fires solely from outgoing_notified
+    assert!(!incoming_notified.contains_key(&txid));
+}

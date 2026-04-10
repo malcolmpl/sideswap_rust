@@ -3018,6 +3018,11 @@ impl Data {
             return None;
         }
 
+        // Cross-dedup: if A5 already fired for this txid, A4 must not fire
+        if wallet_data.outgoing_notified.contains_key(&txid) {
+            return None;
+        }
+
         // Compute per-asset net balance
         let mut balances = BTreeMap::<AssetId, i64>::new();
         for input in tx.inputs.iter() {
@@ -3101,6 +3106,14 @@ impl Data {
         {
             let wallet_data = self.wallet_data.as_ref()?;
             if wallet_data.swap_notifications.contains_key(&txid) {
+                return None;
+            }
+        }
+
+        // Cross-dedup: if A4 already fired for this txid, A5 must not fire
+        {
+            let wallet_data = self.wallet_data.as_ref()?;
+            if wallet_data.incoming_notified.contains_key(&txid) {
                 return None;
             }
         }
