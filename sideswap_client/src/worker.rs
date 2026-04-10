@@ -436,11 +436,6 @@ impl Data {
             .flatten()
             .map(|in_out| &in_out.unblinded.asset);
         self.add_missing_assets(all_asset_ids, true);
-        log::debug!(
-            "NOTIF send_pending_txs firing for {} txs: {:?}",
-            merged_txs.list.len(),
-            merged_txs.list.iter().map(|tx| tx.txid.to_string()).collect::<Vec<_>>()
-        );
         self.fire_tx_notifications(&merged_txs.list);
 
         if let Some(sent_tx) = sent_tx {
@@ -2914,12 +2909,8 @@ impl Data {
     fn register_swap_notification_candidate(&mut self, txid: elements::Txid) {
         let wallet_data = match self.wallet_data.as_mut() {
             Some(wallet_data) => wallet_data,
-            None => {
-                log::debug!("NOTIF register_swap_candidate txid={txid} SKIP: no wallet_data");
-                return;
-            }
+            None => return,
         };
-        let existed = wallet_data.swap_notifications.contains_key(&txid);
         wallet_data
             .swap_notifications
             .entry(txid)
@@ -2927,7 +2918,6 @@ impl Data {
                 created_at: Instant::now(),
                 notified_at: None,
             });
-        log::debug!("NOTIF register_swap_candidate txid={txid} existed={existed}");
     }
 
     /// Evicts stale entries from all notification dedup maps using a 24h TTL.
@@ -2953,20 +2943,26 @@ impl Data {
             .retain(|_, (_, _, received_at)| now.duration_since(*received_at) <= ttl);
     }
 
-    /// Builds an "Outgoing Transaction" notification for swap transactions (A3 tier).
-    /// Marks the swap entry as notified (sets `notified_at`) to prevent A4/A5 from re-firing.
-    /// Returns None if already notified or txid not in swap_notifications.
+    /// Builds a "Swap Transaction" notification (A3 tier) by detecting swaps from transaction
+    /// balance structure: a swap has both net negative (sent asset) and net positive (received
+    /// asset) for different assets. Does not require prior registration in swap_notifications —
+    /// works even when process_local_msg or process_swap_done arrive late (mobile timing race).
+    /// Dedup: returns None if notified_at is already set for this txid.
     fn try_take_swap_notification_message(
         &mut self,
         tx: &models::Transaction,
     ) -> Option<(String, String)> {
         let txid = tx.txid;
+
+        // Dedup: already fired A3 for this txid
+        if self
+            .wallet_data
+            .as_ref()
+            .and_then(|wd| wd.swap_notifications.get(&txid))
+            .map(|m| m.notified_at.is_some())
+            .unwrap_or(false)
         {
-            let wallet_data = self.wallet_data.as_ref()?;
-            let entry = wallet_data.swap_notifications.get(&txid)?;
-            if entry.notified_at.is_some() {
-                return None;
-            }
+            return None;
         }
 
         let mut balances = BTreeMap::<AssetId, i64>::new();
@@ -2976,6 +2972,24 @@ impl Data {
         for output in tx.outputs.iter() {
             *balances.entry(output.unblinded.asset).or_default() += output.unblinded.value as i64;
         }
+
+        // Swap detection: must have BOTH net positive (received) AND net negative (sent).
+        // Guard: if the only negative asset is L-BTC and net exactly equals network_fee,
+        // this is a pure fee payment when receiving a non-L-BTC asset — not a swap.
+        let has_incoming = balances.values().any(|&v| v > 0);
+        let has_outgoing = balances.iter().any(|(asset_id, &amount)| {
+            if amount >= 0 {
+                return false;
+            }
+            if *asset_id == self.policy_asset {
+                return (-amount) as u64 > tx.network_fee;
+            }
+            true
+        });
+        if !has_incoming || !has_outgoing {
+            return None;
+        }
+
         let (asset_id, mut amount) = balances
             .into_iter()
             .filter(|(_, amount)| *amount < 0)
@@ -2986,7 +3000,12 @@ impl Data {
         }
         let asset = self.assets.get(&asset_id)?;
         let amount = sideswap_types::asset_precision::asset_float_amount_(amount, asset.precision);
+        let prec = asset.precision.value() as usize;
+        let body = format!("Sent: {}  {:.prec$}", asset.ticker.0, amount, prec = prec);
+        // asset reference ends here — mutable borrows below are safe
 
+        // Register as swap candidate (idempotent) then mark as notified.
+        self.register_swap_notification_candidate(txid);
         if let Some(entry) = self
             .wallet_data
             .as_mut()
@@ -2994,13 +3013,7 @@ impl Data {
         {
             entry.notified_at = Some(Instant::now());
         }
-        Some((
-            "Swap Transaction".to_owned(),
-            {
-                let prec = asset.precision.value() as usize;
-                format!("Sent: {}  {:.prec$}", asset.ticker.0, amount, prec = prec)
-            },
-        ))
+        Some(("Swap Transaction".to_owned(), body))
     }
 
     /// Builds an "Incoming Transaction" notification for received assets (A4 tier).
@@ -3208,17 +3221,8 @@ impl Data {
             let txid = tx.txid;
             let mut handled = false;
 
-            // Log swap_notifications state for this txid before A3 attempt
-            let swap_state = self.wallet_data.as_ref().map(|wd| {
-                wd.swap_notifications.get(&txid).map(|m| {
-                    format!("notified_at={}", m.notified_at.is_some())
-                }).unwrap_or_else(|| "absent".to_owned())
-            }).unwrap_or_else(|| "no_wallet_data".to_owned());
-            log::debug!("NOTIF fire txid={txid} swap_state={swap_state}");
-
             // A3: swap outgoing — runs first so A4 can check notified_at guard
             if let Some((title, body)) = self.try_take_swap_notification_message(tx) {
-                log::debug!("NOTIF fire txid={txid} A3 fired title={title:?}");
                 self.ui
                     .send(proto::from::Msg::LocalMessage(proto::from::LocalMessage {
                         title,
@@ -3230,7 +3234,6 @@ impl Data {
             // A4: incoming — only if A3 did not fire for this txid
             if !handled {
                 if let Some((title, body)) = self.try_make_incoming_notification_message(tx) {
-                    log::debug!("NOTIF fire txid={txid} A4 fired title={title:?}");
                     self.ui
                         .send(proto::from::Msg::LocalMessage(proto::from::LocalMessage {
                             title,
@@ -3243,7 +3246,6 @@ impl Data {
             // A5: outgoing send — only if neither A3 nor A4 fired for this txid
             if !handled {
                 if let Some((title, body)) = self.try_make_outgoing_notification_message(tx) {
-                    log::debug!("NOTIF fire txid={txid} A5 fired title={title:?}");
                     self.ui
                         .send(proto::from::Msg::LocalMessage(proto::from::LocalMessage {
                             title,
@@ -3259,20 +3261,13 @@ impl Data {
             if let Some(wd) = self.wallet_data.as_mut() {
                 if let Some((title, body, _)) = wd.pending_wallet_notifications.remove(&txid) {
                     if !handled {
-                        log::debug!("NOTIF fire txid={txid} fallback fired title={title:?}");
                         self.ui
                             .send(proto::from::Msg::LocalMessage(proto::from::LocalMessage {
                                 title,
                                 body,
                             }));
-                    } else {
-                        log::debug!("NOTIF fire txid={txid} fallback discarded (already handled)");
                     }
                 }
-            }
-
-            if !handled {
-                log::debug!("NOTIF fire txid={txid} no notification fired");
             }
         }
     }
@@ -3283,12 +3278,8 @@ impl Data {
         }
         let txid = match notif.txid {
             Some(txid) => txid,
-            None => {
-                log::debug!("NOTIF process_swap_done success but no txid");
-                return;
-            }
+            None => return,
         };
-        log::debug!("NOTIF process_swap_done txid={txid}");
         self.register_swap_notification_candidate(txid);
     }
 
@@ -3300,28 +3291,24 @@ impl Data {
             details,
         } = msg;
         if let api::LocalMessageDetails::Wallet { txid } = details {
-            log::debug!("NOTIF process_local_msg txid={txid} backend_title={title:?}");
             self.register_swap_notification_candidate(txid);
             // If A4 or A5 already fired for this txid (timing race: wallet sync completed
             // before server notification arrived), emit A3 "Swap Transaction" directly now
             // and mark as notified to prevent re-fire in future cycles.
             // Retroactive A3: prior tier fired AND A3 has not yet emitted for this txid.
             // The notified_at guard prevents double-fire if the backend re-sends.
-            let (in_notified, out_notified, swap_notified_at) = self.wallet_data
+            let prior_notified = self.wallet_data
                 .as_ref()
-                .map(|wd| (
-                    wd.incoming_notified.contains_key(&txid),
-                    wd.outgoing_notified.contains_key(&txid),
-                    wd.swap_notifications.get(&txid).map(|m| m.notified_at.is_some()),
-                ))
-                .unwrap_or((false, false, None));
-            log::debug!(
-                "NOTIF process_local_msg txid={txid} in_notified={in_notified} \
-                 out_notified={out_notified} swap_notified_at={swap_notified_at:?}"
-            );
-            let prior_notified = (in_notified || out_notified)
-                && !swap_notified_at.unwrap_or(false);
-            log::debug!("NOTIF process_local_msg txid={txid} prior_notified={prior_notified}");
+                .map(|wd| {
+                    (wd.incoming_notified.contains_key(&txid)
+                        || wd.outgoing_notified.contains_key(&txid))
+                        && !wd
+                            .swap_notifications
+                            .get(&txid)
+                            .map(|m| m.notified_at.is_some())
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
             if prior_notified {
                 if let Some(entry) = self
                     .wallet_data
@@ -3330,7 +3317,6 @@ impl Data {
                 {
                     entry.notified_at = Some(Instant::now());
                 }
-                log::debug!("NOTIF process_local_msg txid={txid} => retroactive A3 fired");
                 self.ui.send(proto::from::Msg::LocalMessage(proto::from::LocalMessage {
                     title: "Swap Transaction".to_owned(),
                     body,
@@ -3345,10 +3331,6 @@ impl Data {
                     .get(&txid)
                     .map(|m| m.notified_at.is_some())
                     .unwrap_or(false);
-                log::debug!(
-                    "NOTIF process_local_msg txid={txid} already_handled={already_handled} \
-                     => deferred path"
-                );
                 if !already_handled {
                     wd.pending_wallet_notifications
                         .entry(txid)
